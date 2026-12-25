@@ -4,9 +4,9 @@ import android.util.Log
 import kotlin.system.exitProcess
 
 /**
- * Runs inside the Shizuku-spawned process (ADB/shell uid). It exposes only three
- * fixed actions - enable mobile data, Wi-Fi and location - each of which runs a
- * hardcoded command. It deliberately does NOT accept an arbitrary command string,
+ * Runs inside the Shizuku-spawned process (ADB/shell uid). It exposes only four
+ * fixed actions - enable mobile data, Wi-Fi and location, and give this app Do Not
+ * Disturb access - each of which runs a hardcoded command. It deliberately does NOT accept an arbitrary command string,
  * so it cannot be used as a general remote shell. Shizuku instantiates this via
  * its no-argument constructor.
  */
@@ -27,11 +27,11 @@ class UserService : IUserService.Stub() {
     // location_mode 3 = high accuracy (GPS + network).
     override fun enableLocation(): Boolean = run("settings", "put", "secure", "location_mode", "3")
 
-    // zen_mode 0 = Do Not Disturb off, so an alarm is actually heard (notably on Samsung).
-    override fun turnDndOff(): Boolean = run("settings", "put", "global", "zen_mode", "0")
-
-    // zen_mode 2 = total silence, so the covert run makes no sound at all.
-    override fun turnDndTotalSilence(): Boolean = run("settings", "put", "global", "zen_mode", "2")
+    // Same as the "Do Not Disturb access" switch in Settings, for this app only; the app
+    // then changes DND itself. Writing the zen_mode setting directly does not work:
+    // Android puts the old value straight back.
+    override fun grantDndAccess(): Boolean =
+        run("cmd", "notification", "allow_dnd", BuildConfig.APPLICATION_ID)
 
     /**
      * Runs one fixed command (argument vector, not a shell string) and reports

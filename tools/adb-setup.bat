@@ -19,6 +19,9 @@ echo Allowing full-screen alarm and ignoring battery optimisation...
 adb shell appops set %PKG% USE_FULL_SCREEN_INTENT allow
 adb shell dumpsys deviceidle whitelist +%PKG%
 
+echo Allowing the alarm to override Do Not Disturb...
+adb shell cmd notification allow_dnd %PKG%
+
 echo Enabling device-admin lock...
 adb shell dpm set-active-admin %PKG%/.AdminReceiver
 

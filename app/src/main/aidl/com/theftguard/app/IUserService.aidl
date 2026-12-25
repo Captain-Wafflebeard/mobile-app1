@@ -11,6 +11,5 @@ interface IUserService {
     boolean enableMobileData() = 2;
     boolean enableWifi() = 3;
     boolean enableLocation() = 4;
-    boolean turnDndOff() = 5;        // so the loud alarm is heard (helps Samsung)
-    boolean turnDndTotalSilence() = 6; // so the silent run makes no sound at all
+    boolean grantDndAccess() = 7; // lets this app switch Do Not Disturb itself
 }

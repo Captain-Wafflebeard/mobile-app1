@@ -14,6 +14,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -92,6 +93,11 @@ class AlarmService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // A loud trigger beats a silent run that is still going.
+        if (running && silent) {
+            stopAlarmResources()
+            silent = false
+        }
         if (!running) startAlarm(wantLive, target)
         return START_STICKY
     }
@@ -107,9 +113,9 @@ class AlarmService : Service() {
         running = true
 
         startForegroundWithNotification()
-        // If Shizuku is set up, turn mobile data / Wi-Fi / location on and switch DND
-        // off so the alarm is heard (notably on Samsung). No-op without Shizuku.
-        ShizukuManager.applyForAlarm(this, silent = false)
+        // If Shizuku is set up, turn mobile data / Wi-Fi / location on and get DND
+        // access, then switch DND off. No-op without Shizuku.
+        ShizukuManager.applyForAlarm(this) { if (running && !silent) overrideDoNotDisturb() }
         lockDeviceIfAdmin()
 
         wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
@@ -136,7 +142,7 @@ class AlarmService : Service() {
         silent = true
 
         startSilentForeground()
-        ShizukuManager.applyForAlarm(this, silent = true)
+        ShizukuManager.applyForAlarm(this) { if (running && silent) silenceEverything() }
         silenceEverything()
 
         // Live tracking can run up to ~30 min; a one-shot only needs a short window.
@@ -192,7 +198,11 @@ class AlarmService : Service() {
         tts?.shutdown()
         tts = null
 
-        soundThread?.interrupt()
+        soundThread?.let {
+            it.interrupt()
+            // Let it hand the call audio route back before the volumes are restored.
+            runCatching { it.join(SOUND_STOP_WAIT_MS) }
+        }
         soundThread = null
 
         abandonAlarmAudioFocus()
@@ -298,7 +308,9 @@ class AlarmService : Service() {
     private val enforcedStreams = intArrayOf(AudioManager.STREAM_ALARM, AudioManager.STREAM_MUSIC)
 
     private fun rememberOriginalVolumes() {
-        for (stream in enforcedStreams) originalVolumes[stream] = audioManager.getStreamVolume(stream)
+        for (stream in enforcedStreams + AudioManager.STREAM_VOICE_CALL) {
+            originalVolumes[stream] = audioManager.getStreamVolume(stream)
+        }
     }
 
     private fun restoreOriginalVolumes() {
@@ -310,7 +322,8 @@ class AlarmService : Service() {
 
     private fun enforceMaxVolume() {
         if (!running) return
-        for (stream in enforcedStreams) {
+        val streams = if (dndFallbackActive) enforcedStreams + AudioManager.STREAM_VOICE_CALL else enforcedStreams
+        for (stream in streams) {
             runCatching {
                 if (audioManager.isStreamMute(stream)) {
                     audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0)
@@ -330,8 +343,12 @@ class AlarmService : Service() {
 
     /** Backup in case a volume change doesn't produce a settings notification. */
     private val volumePoller = object : Runnable {
+        private var ticks = 0
+
         override fun run() {
             enforceMaxVolume()
+            // Also catches DND being switched back on while the alarm sounds.
+            if (++ticks % DND_CHECK_TICKS == 0) overrideDoNotDisturb()
             mainHandler.postDelayed(this, VOLUME_POLL_MS)
         }
     }
@@ -342,18 +359,32 @@ class AlarmService : Service() {
         mainHandler.post(volumePoller)
     }
 
-    /** Alarms normally bypass DND, but if we have policy access make sure nothing is filtered. */
+    private fun isDndOn(): Boolean {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val filter = nm.currentInterruptionFilter
+        return filter != NotificationManager.INTERRUPTION_FILTER_ALL &&
+            filter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+    }
+
+    /**
+     * Switches DND off. Alarms pass through DND only if its settings allow them,
+     * which can't be relied on (Samsung users often have that exception disabled).
+     */
     private fun overrideDoNotDisturb() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (!nm.isNotificationPolicyAccessGranted) return
-        originalInterruptionFilter = nm.currentInterruptionFilter
+        // Remember the state from before the alarm, even if DND is only turned on later.
+        if (originalInterruptionFilter == null) originalInterruptionFilter = nm.currentInterruptionFilter
+        if (!nm.isNotificationPolicyAccessGranted || !isDndOn()) return
         runCatching { nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL) }
+            .onFailure { Log.w(TAG, "Could not switch DND off", it) }
     }
 
     private fun restoreDoNotDisturb() {
         val filter = originalInterruptionFilter ?: return
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.isNotificationPolicyAccessGranted) runCatching { nm.setInterruptionFilter(filter) }
+        if (nm.isNotificationPolicyAccessGranted && filter != nm.currentInterruptionFilter) {
+            runCatching { nm.setInterruptionFilter(filter) }
+        }
         originalInterruptionFilter = null
     }
 
@@ -366,11 +397,7 @@ class AlarmService : Service() {
 
     private var focusRequest: AudioFocusRequest? = null
 
-    /**
-     * Some OEMs (notably Samsung) won't route a third-party alarm track while Do
-     * Not Disturb is on unless the app holds alarm audio focus. Request it so the
-     * siren actually plays through DND.
-     */
+    /** Pauses music and other players so nothing competes with the siren. */
     private fun requestAlarmAudioFocus() {
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(alarmAttributes)
@@ -392,56 +419,127 @@ class AlarmService : Service() {
             val engine = tts ?: return@TextToSpeech
             if (status == TextToSpeech.SUCCESS) {
                 engine.language = Locale.US
-                engine.setAudioAttributes(alarmAttributes)
                 engine.setSpeechRate(0.9f)
                 ttsReady = true
             }
         }
     }
 
+    // ---------------------------------------------------------------- DND fallback
+
+    /**
+     * Voice-call audio is the one kind Android never mutes for DND, not even in
+     * "total silence". Used on top of the alarm stream while DND can't be switched off.
+     */
+    private val dndFallbackAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+
+    @Volatile
+    private var dndFallbackActive = false
+
+    /** Opens the fallback track, routed to the loudspeaker instead of the earpiece. */
+    private fun openDndFallback(): AudioTrack? = runCatching {
+        Log.w(TAG, "DND is still on, also playing on the call audio path")
+        val track = buildTrack(dndFallbackAttributes)
+        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            ?.let { track.setPreferredDevice(it) }
+        setCallAudioOnSpeaker(true)
+        track.play()
+        dndFallbackActive = true // volume enforcement now covers the call stream too
+        track
+    }.onFailure { Log.w(TAG, "DND fallback unavailable", it) }.getOrNull()
+
+    private fun closeDndFallback(track: AudioTrack) {
+        dndFallbackActive = false
+        closeTrack(track)
+        setCallAudioOnSpeaker(false)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setCallAudioOnSpeaker(on: Boolean) {
+        runCatching {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                audioManager.isSpeakerphoneOn = on
+            } else if (on) {
+                audioManager.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    ?.let { audioManager.setCommunicationDevice(it) }
+            } else {
+                audioManager.clearCommunicationDevice()
+            }
+        }.onFailure { Log.w(TAG, "Could not route call audio to the speaker", it) }
+    }
+
+    private fun buildTrack(attributes: AudioAttributes): AudioTrack = AudioTrack.Builder()
+        .setAudioAttributes(attributes)
+        .setAudioFormat(
+            AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build()
+        )
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        // Two chunks (16-bit samples), so writing to two tracks in turn starves neither.
+        .setBufferSizeInBytes(
+            maxOf(
+                AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2,
+                CHUNK_SAMPLES * 2 * 2,
+            )
+        )
+        .build()
+        .apply { setVolume(AudioTrack.getMaxVolume()) }
+
+    private fun closeTrack(track: AudioTrack) {
+        runCatching {
+            track.pause()
+            track.flush()
+        }
+        track.release()
+    }
+
     /** Alternates the spoken warning with a siren until stopped. */
     private fun soundLoop() {
         val siren = buildSiren()
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(alarmAttributes)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(
-                AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2
-            )
-            .build()
+        val track = buildTrack(alarmAttributes)
+        var fallback: AudioTrack? = null
 
         try {
-            track.setVolume(AudioTrack.getMaxVolume())
             track.play()
-            val chunk = SAMPLE_RATE / 4 // write 250 ms at a time so we can stop quickly
             while (running) {
-                speakWarning()
+                val dndOn = isDndOn()
+                if (dndOn && fallback == null) {
+                    fallback = openDndFallback()
+                } else if (!dndOn && fallback != null) {
+                    closeDndFallback(fallback)
+                    fallback = null
+                }
+                speakWarning(if (fallback != null) dndFallbackAttributes else alarmAttributes)
                 var offset = 0
                 while (running && offset < siren.size) {
-                    val n = minOf(chunk, siren.size - offset)
+                    // Written in small chunks so we can stop quickly.
+                    val n = minOf(CHUNK_SAMPLES, siren.size - offset)
                     track.write(siren, offset, n)
+                    fallback?.write(siren, offset, n)
                     offset += n
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Sound loop ended", e)
         } finally {
-            runCatching { track.stop() }
-            track.release()
+            fallback?.let { closeDndFallback(it) }
+            closeTrack(track)
         }
     }
 
     /** Speaks the warning and blocks until it is finished (or times out). */
-    private fun speakWarning() {
+    private fun speakWarning(attributes: AudioAttributes) {
         val engine = tts
         if (!ttsReady || engine == null) return
+        engine.setAudioAttributes(attributes)
         val done = CountDownLatch(1)
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
@@ -486,7 +584,10 @@ class AlarmService : Service() {
         private const val SILENT_CHANNEL_ID = "theft_silent"
         private const val NOTIFICATION_ID = 1
         private const val SAMPLE_RATE = 44_100
+        private const val CHUNK_SAMPLES = SAMPLE_RATE / 4 // 250 ms
         private const val VOLUME_POLL_MS = 200L
+        private const val DND_CHECK_TICKS = 5 // every 5th volume poll = once a second
+        private const val SOUND_STOP_WAIT_MS = 600L
 
         /** How long a silent run may stay up: a one-shot needs little, live up to ~30 min. */
         private const val SILENT_MAX_MS = 150_000L

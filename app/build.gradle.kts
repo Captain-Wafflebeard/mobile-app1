@@ -10,9 +10,12 @@ android {
     defaultConfig {
         applicationId = "com.theftguard.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        // Keep at 34. From target 35 on, Android ignores an app's request to switch the
+        // user's Do Not Disturb off (setInterruptionFilter only touches the app's own
+        // DND rule), which leaves the alarm muted on phones whose DND blocks alarms.
+        targetSdk = 34
+        versionCode = 4
+        versionName = "1.3"
     }
 
     buildFeatures {

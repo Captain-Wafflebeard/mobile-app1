@@ -204,6 +204,11 @@ class MainActivity : Activity() {
             { (getSystemService(POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName) },
             { openSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) },
         )
+        steps += Step(
+            getString(R.string.item_dnd_title), getString(R.string.item_dnd_detail),
+            { hasDndAccess() },
+            { openSettings(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) },
+        )
         return steps
     }
 
@@ -360,8 +365,8 @@ class MainActivity : Activity() {
         addItem(
             title = getString(R.string.item_dnd_title),
             detail = getString(R.string.item_dnd_detail),
-            done = (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).isNotificationPolicyAccessGranted,
-            required = false,
+            done = hasDndAccess(),
+            required = true,
         ) { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
 
         addItem(
@@ -408,6 +413,9 @@ class MainActivity : Activity() {
 
     private fun hasForegroundLocation() =
         checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasDndAccess() =
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).isNotificationPolicyAccessGranted
 
     private fun requestForegroundLocation() {
         requestPermissions(

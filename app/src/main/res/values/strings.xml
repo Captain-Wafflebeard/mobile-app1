@@ -25,7 +25,7 @@
     <string name="item_volume_keys_title">Block volume buttons</string>
     <string name="item_volume_keys_detail">Enable \"Theft Guard volume lock\" in Accessibility settings. The volume buttons then do nothing while the alarm sounds. (Even without this, the volume is forced back to maximum instantly.)</string>
     <string name="item_dnd_title">Override Do Not Disturb</string>
-    <string name="item_dnd_detail">Allows the app to switch off Do Not Disturb while the alarm sounds.</string>
+    <string name="item_dnd_detail">Needed for the alarm to be heard while Do Not Disturb is on, especially on Samsung. In the list that opens, find Theft Guard and turn it on.</string>
 
     <string name="trusted_header">Trusted numbers (get the GPS location by SMS)</string>
     <string name="trusted_hint">e.g. +15551234567, +447700900123</string>

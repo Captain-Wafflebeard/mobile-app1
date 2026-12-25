@@ -20,14 +20,13 @@ with the owner's PIN, pattern, password or fingerprint.
 | Trigger keywords | `SmsReceiver` matches `body.trim()` exactly (case-sensitive). `Stolen` / `Stolen_live` = loud alarm, one-shot or a pin every minute. `silent_stolen`, `silent_stolen_live`, `silent_stolen_<number>`, `silent_stolen_live_<number>` = silent runs (one-shot or live, optionally texting one given number). `stop_stolen` = stop any run. If several arrive together, stop wins, then loud, then silent. |
 | Silent "secret mission" | No siren, no "stolen" screen, no screen lock, no volume takeover. `AlarmService` runs a quiet foreground service (shown as a bland "Syncing" notification so a thief sees nothing odd), turns data/Wi-Fi/location on via Shizuku, switches the phone to total silence (DND), sends the location, then stops. Not persisted across reboots. |
 | Live tracking | With a `_live` keyword, `LocationReporter` keeps sending a fresh pin every minute for up to 30 minutes (or until `stop_stolen`). Note: this is repeated pins, not a single auto-updating Google "live location" link — that would need a server/account, so it is intentionally not used (keeps the app free and API-free). |
-| DND / being heard | The loud alarm plays on the alarm stream (bypasses DND) and, if Shizuku is granted, also turns DND off via shell (`zen_mode 0`) so it is reliably heard on phones like Samsung that otherwise mute it. The silent run instead forces total silence (`zen_mode 2`). |
 | Say "this phone is stolen" | `AlarmService` alternates text-to-speech ("Warning! This phone is stolen!") with a generated siren. Both play on the **alarm** audio stream, so silent or vibrate mode doesn't mute them. |
 | Full volume that can't be lowered | The alarm and media streams are forced to maximum and unmuted. A `ContentObserver` on the volume settings and a 200 ms poll put the volume straight back if anything lowers it. The alarm screen consumes the volume keys. The optional **accessibility service** (`VolumeLockService`) blocks the volume buttons system-wide, including on the lock screen. |
 | Stops only when unlocked | The alarm listens for `ACTION_USER_PRESENT`, which Android sends when the lock screen is dismissed. The alarm screen has no stop button. The back button is ignored. |
 | Thief has the phone unlocked | With the optional **device admin** enabled, the phone locks itself (`lockNow()`) as soon as the alarm starts. |
 | Thief reboots the phone | The alarm state is stored in device-protected storage. The alarm restarts on `LOCKED_BOOT_COMPLETED`, before the PIN is entered. The first PIN unlock after boot (`BOOT_COMPLETED`) cancels it. |
 | GPS location | `LocationReporter` waits for a fresh fix (falling back to last known) and sends a Google Maps link, accuracy, time and battery level. One-shot by default, or repeated every minute in live mode. Delivery is **SMS** to the trusted numbers, **email** over SMTP (offered only when Shizuku is granted, since it needs data), or, when the keyword carries a `_<number>`, a one-off/live **SMS to just that number**. |
-| Do Not Disturb | Alarm-stream audio normally bypasses Do Not Disturb. If the app has DND access, it also switches DND off for the duration and then restores it. |
+| Do Not Disturb | DND only lets alarms through if its settings say so, and on Samsung that exception is often off. With **DND access** the app switches DND off (re-checked every second) and restores it afterwards. With Shizuku it grants itself that access when triggered. While DND stays on, the siren also plays on the call audio path via the loudspeaker, which Android never mutes for DND. `targetSdk` must stay at 34: from 35 on, Android ignores an app's request to switch the user's DND off. The silent run instead sets total silence, which stays on until you turn DND off. |
 
 When the alarm stops, the original volume levels and DND mode are restored.
 
@@ -43,7 +42,7 @@ Open **Theft Guard** and complete the checklist:
 6. **Lock screen on alarm** (recommended). This is the device admin.
 7. **Block volume buttons** (recommended). Turn on *Theft Guard volume lock* in Accessibility settings.
    On Android 13+, a sideloaded APK must first get *App info → ⋮ → Allow restricted settings*. This also applies to the SMS permission.
-8. **Override Do Not Disturb** (recommended).
+8. **Override Do Not Disturb** (required to be heard while DND is on).
 
 Use **Test alarm** to try it. To stop the test, unlock the phone. If device admin is off, press the power button to lock the phone, then unlock it.
 
@@ -58,8 +57,8 @@ and location ON** automatically the moment the "Stolen" SMS arrives, so the phon
 stays reachable.
 
 The app talks to Shizuku through a tiny service (`UserService`) that exposes only
-three fixed switches — enable mobile data, Wi-Fi, location — and takes no arbitrary
-commands, so it isn't a general remote shell.
+four fixed actions — enable mobile data, Wi-Fi and location, and give Theft Guard
+itself Do Not Disturb access — and takes no arbitrary commands, so it isn't a general remote shell.
 
 Caveat: on a non-rooted phone, Shizuku must be restarted after each reboot, so the
 auto-enable won't fire again until it's running. The SMS alarm and location-by-SMS

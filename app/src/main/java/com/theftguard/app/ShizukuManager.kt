@@ -22,8 +22,8 @@ object ShizukuManager {
     private var service: IUserService? = null
     private var binding = false
 
-    /** What to run once the user service is connected (null = nothing pending). */
-    private var pendingSilent: Boolean? = null
+    /** The DND callback of a run waiting for the user service (null = nothing pending). */
+    private var pending: (() -> Unit)? = null
 
     fun isAvailable(): Boolean = try {
         Shizuku.pingBinder()
@@ -54,10 +54,9 @@ object ShizukuManager {
             } else {
                 null
             }
-            if (pendingSilent != null) {
-                val silent = pendingSilent!!
-                pendingSilent = null
-                applyActions(silent)
+            pending?.let {
+                pending = null
+                applyActions(it)
             }
         }
 
@@ -75,7 +74,7 @@ object ShizukuManager {
             )
                 .daemon(false)
                 .processNameSuffix("shizuku")
-                .version(3)
+                .version(4)
             Shizuku.bindUserService(args, connection)
         } catch (e: Throwable) {
             binding = false
@@ -84,27 +83,27 @@ object ShizukuManager {
     }
 
     /**
-     * Turn on mobile data, Wi-Fi and location, and set Do Not Disturb to match the
-     * run: off for the loud alarm (so it is heard, notably on Samsung), total silence
-     * for the covert run. Called when the alarm starts; a no-op without Shizuku.
+     * Give the app Do Not Disturb access, then turn on mobile data, Wi-Fi and location.
+     * [onDndAccess] runs once DND access is in place, so the caller can set DND to match
+     * the run. Called when the alarm starts; a no-op without Shizuku.
      */
-    fun applyForAlarm(context: Context, silent: Boolean) {
+    fun applyForAlarm(context: Context, onDndAccess: () -> Unit) {
         if (!hasPermission()) return
         if (service != null) {
-            applyActions(silent)
+            applyActions(onDndAccess)
         } else {
-            pendingSilent = silent
+            pending = onDndAccess
             bind(context.applicationContext)
         }
     }
 
-    private fun applyActions(silent: Boolean) {
+    private fun applyActions(onDndAccess: () -> Unit) {
         val svc = service ?: return
+        // DND first: it decides whether the alarm is heard.
+        runCatching { svc.grantDndAccess() }.onFailure { Log.w(TAG, "grantDndAccess failed", it) }
+        onDndAccess()
         runCatching { svc.enableMobileData() }.onFailure { Log.w(TAG, "enableMobileData failed", it) }
         runCatching { svc.enableWifi() }.onFailure { Log.w(TAG, "enableWifi failed", it) }
         runCatching { svc.enableLocation() }.onFailure { Log.w(TAG, "enableLocation failed", it) }
-        runCatching {
-            if (silent) svc.turnDndTotalSilence() else svc.turnDndOff()
-        }.onFailure { Log.w(TAG, "DND change failed", it) }
     }
 }
